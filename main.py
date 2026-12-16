@@ -2,6 +2,8 @@ import json
 import logging
 import os
 import sys
+import time
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import requests
 from plexapi.exceptions import NotFound
 from plexapi.myplex import MyPlexAccount
@@ -41,6 +43,49 @@ def setup_logging():
 
 
 logger = setup_logging()
+
+
+class UptimeKumaPusher:
+    def __init__(self, push_url):
+        self.push_url = push_url.strip() if push_url else ""
+        self.enabled = bool(self.push_url)
+        if self.enabled:
+            logger.debug("Uptime Kuma push monitoring enabled")
+        else:
+            logger.debug("UPTIME_KUMA_PUSH_URL not set; Uptime Kuma push pings disabled")
+
+    def _build_url(self, status, msg, ping_ms=None):
+        parsed = urlparse(self.push_url)
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        query["status"] = status
+        query["msg"] = msg[:240]
+        if ping_ms is not None:
+            query["ping"] = str(max(0, int(ping_ms)))
+        return urlunparse(parsed._replace(query=urlencode(query)))
+
+    def ping(self, phase, msg, ping_ms=None):
+        if not self.enabled:
+            return
+        # Map logical phases ("start", "ok", "fail") to Uptime Kuma push statuses ("up", "down")
+        kuma_status = "down" if phase == "fail" else "up"
+        formatted_msg = f"{phase}: {msg}"
+        url = self._build_url(status=kuma_status, msg=formatted_msg, ping_ms=ping_ms)
+        logger.debug("Sending Uptime Kuma push (phase=%s, status=%s, msg='%s')", phase, kuma_status, formatted_msg)
+        try:
+            resp = requests.get(url, timeout=15)
+            resp.raise_for_status()
+            logger.debug("Uptime Kuma push succeeded (phase=%s, HTTP %s)", phase, resp.status_code)
+        except requests.RequestException as exc:
+            logger.warning("Failed to send Uptime Kuma push (phase=%s): %s", phase, exc)
+
+    def start(self, msg="letterboxd-sync started"):
+        self.ping(phase="start", msg=msg)
+
+    def ok(self, msg="letterboxd-sync completed", ping_ms=None):
+        self.ping(phase="ok", msg=msg, ping_ms=ping_ms)
+
+    def fail(self, msg, ping_ms=None):
+        self.ping(phase="fail", msg=msg, ping_ms=ping_ms)
 
 
 def scrape_letterboxd(listUrl):
@@ -390,7 +435,6 @@ def radarr_watchlist_sync(
         missing_count,
     )
 
-    # Movies that had the letterboxd tag but are no longer on the Letterboxd watchlist
     movies_to_search = []
     newly_removed_ids = set()
     for movie in radarr_movies:
@@ -420,8 +464,6 @@ def radarr_watchlist_sync(
     else:
         logger.info("No movies removed from Letterboxd watchlist; skipping MoviesSearch trigger")
 
-    # Transition movies on RADARR_REMOVED_PROFILE that have reached desired quality to RADARR_COMPLETED_PROFILE
-    # Skip newly removed movies so Radarr evaluates qualityCutoffNotMet against RADARR_REMOVED_PROFILE on the next run
     completed_count = 0
     if completed_profile_id is not None and completed_profile_id != removed_profile_id:
         for movie in radarr_movies:
@@ -465,6 +507,12 @@ def radarr_watchlist_sync(
         )
 
     logger.info("Finished Radarr watchlist sync for '%s'", letterboxd_username)
+    return {
+        "added": added_count,
+        "updated": updated_count,
+        "removed": len(movies_to_search),
+        "completed": completed_count,
+    }
 
 
 def plex_watchlist_sync(base_url, plex_host, plex_token, letterboxd_username):
@@ -530,12 +578,14 @@ def plex_watchlist_sync(base_url, plex_host, plex_token, letterboxd_username):
         already_present_count,
         not_on_server_count,
     )
+    return {"added": added_count, "removed": removed_count}
 
 
 def plex_collection_sync(base_url, plex_host, plex_token, collections):
     logger.info("Starting Plex collection sync for %d configured list path(s)", len(collections))
     server = PlexServer(plex_host, plex_token)
     movies_section = server.library.section("Movies")
+    synced_count = 0
 
     for listPath in collections:
         listUrl = build_list_url(base_url, listPath)
@@ -582,6 +632,7 @@ def plex_collection_sync(base_url, plex_host, plex_token, collections):
                 logger.info("Removed %d item(s) from Plex collection '%s'", len(to_remove), collection_title)
             if not to_add and not to_remove:
                 logger.info("Plex collection '%s' is already up to date (%d items)", collection_title, len(plexFilms))
+            synced_count += 1
         except NotFound:
             if not plexFilms:
                 logger.warning(
@@ -597,10 +648,15 @@ def plex_collection_sync(base_url, plex_host, plex_token, collections):
                 len(plexFilms),
                 missing_count,
             )
+            synced_count += 1
+
+    return {"collections_synced": synced_count}
 
 
 def main():
+    started_at = time.monotonic()
     logger.info("Starting letterboxd-sync run")
+
     plex_token = os.getenv("PLEX_TOKEN")
     plex_host = os.getenv("PLEX_HOST")
     letterboxd_username = os.getenv("LETTERBOXD_USERNAME")
@@ -612,70 +668,103 @@ def main():
     removed_profile = os.getenv("RADARR_REMOVED_PROFILE")
     completed_profile = os.getenv("RADARR_COMPLETED_PROFILE")
     radarr_tag_name = os.getenv("RADARR_TAG_NAME", "letterboxd")
+    kuma_push_url = os.getenv("UPTIME_KUMA_PUSH_URL")
 
-    logger.debug(
-        "Environment summary: base_url='%s', letterboxd_username=%s, plex_configured=%s, radarr_configured=%s",
-        base_url,
-        f"'{letterboxd_username}'" if letterboxd_username else "None",
-        bool(plex_token and plex_host),
-        bool(radarr_url and radarr_api_key),
-    )
+    kuma = UptimeKumaPusher(kuma_push_url)
+    kuma.start("letterboxd-sync started")
 
-    if plex_token and plex_host:
-        if letterboxd_username:
-            try:
-                plex_watchlist_sync(base_url, plex_host, plex_token, letterboxd_username)
-            except RuntimeError as exc:
-                logger.error("Plex watchlist sync aborted: %s", exc)
-            except Exception:
-                logger.exception("Unexpected error during Plex watchlist sync")
+    errors = []
+    summary_parts = []
+
+    try:
+        if plex_token and plex_host:
+            if letterboxd_username:
+                try:
+                    pw_stats = plex_watchlist_sync(base_url, plex_host, plex_token, letterboxd_username)
+                    summary_parts.append(f"plex_wl=+{pw_stats['added']}/-{pw_stats['removed']}")
+                except RuntimeError as exc:
+                    err_msg = f"Plex watchlist sync failed: {exc}"
+                    logger.error(err_msg)
+                    errors.append(err_msg)
+                except Exception as exc:
+                    err_msg = f"Unexpected Plex watchlist error: {exc}"
+                    logger.exception("Unexpected error during Plex watchlist sync")
+                    errors.append(err_msg)
+            else:
+                logger.info("Skipping Plex watchlist sync: LETTERBOXD_USERNAME not set")
+
+            raw_collections = os.getenv("COLLECTIONS")
+            if raw_collections:
+                try:
+                    collections = json.loads(raw_collections)
+                    if not isinstance(collections, list):
+                        logger.warning("Skipping collections: COLLECTIONS must be a JSON list")
+                    else:
+                        col_stats = plex_collection_sync(base_url, plex_host, plex_token, collections)
+                        summary_parts.append(f"collections={col_stats['collections_synced']}")
+                except json.JSONDecodeError as exc:
+                    err_msg = f"Invalid COLLECTIONS JSON: {exc}"
+                    logger.error("Skipping collections: %s", err_msg)
+                    errors.append(err_msg)
+                except Exception as exc:
+                    err_msg = f"Unexpected collection sync error: {exc}"
+                    logger.exception("Unexpected error during Plex collection sync")
+                    errors.append(err_msg)
+            else:
+                logger.info("Skipping Plex collection sync: COLLECTIONS not set")
         else:
-            logger.info("Skipping Plex watchlist sync: LETTERBOXD_USERNAME not set")
+            logger.warning("Skipping Plex sync: PLEX_TOKEN and/or PLEX_HOST not configured")
 
-        raw_collections = os.getenv("COLLECTIONS")
-        if raw_collections:
-            try:
-                collections = json.loads(raw_collections)
-                if not isinstance(collections, list):
-                    logger.warning("Skipping collections: COLLECTIONS must be a JSON list")
-                else:
-                    plex_collection_sync(base_url, plex_host, plex_token, collections)
-            except json.JSONDecodeError as exc:
-                logger.error("Skipping collections: invalid COLLECTIONS JSON (%s)", exc)
-            except Exception:
-                logger.exception("Unexpected error during Plex collection sync")
-        else:
-            logger.info("Skipping Plex collection sync: COLLECTIONS not set")
-    else:
-        logger.warning("Skipping Plex sync: PLEX_TOKEN and/or PLEX_HOST not configured")
-
-    if radarr_url and radarr_api_key and letterboxd_username:
-        if watchlist_profile and removed_profile:
-            try:
-                radarr_watchlist_sync(
-                    base_url=base_url,
-                    letterboxd_username=letterboxd_username,
-                    radarr_url=radarr_url,
-                    radarr_api_key=radarr_api_key,
-                    watchlist_profile_name=watchlist_profile,
-                    removed_profile_name=removed_profile,
-                    completed_profile_name=completed_profile,
-                    tag_name=radarr_tag_name,
+        if radarr_url and radarr_api_key and letterboxd_username:
+            if watchlist_profile and removed_profile:
+                try:
+                    r_stats = radarr_watchlist_sync(
+                        base_url=base_url,
+                        letterboxd_username=letterboxd_username,
+                        radarr_url=radarr_url,
+                        radarr_api_key=radarr_api_key,
+                        watchlist_profile_name=watchlist_profile,
+                        removed_profile_name=removed_profile,
+                        completed_profile_name=completed_profile,
+                        tag_name=radarr_tag_name,
+                    )
+                    summary_parts.append(
+                        f"radarr=+{r_stats['added']}/~{r_stats['updated']}/-{r_stats['removed']}/c{r_stats['completed']}"
+                    )
+                except RuntimeError as exc:
+                    err_msg = f"Radarr watchlist sync failed: {exc}"
+                    logger.error(err_msg)
+                    errors.append(err_msg)
+                except Exception as exc:
+                    err_msg = f"Unexpected Radarr sync error: {exc}"
+                    logger.exception("Unexpected error during Radarr watchlist sync")
+                    errors.append(err_msg)
+            else:
+                logger.warning(
+                    "Skipping Radarr sync: both RADARR_WATCHLIST_PROFILE and RADARR_REMOVED_PROFILE must be set"
                 )
-            except RuntimeError as exc:
-                logger.error("Radarr watchlist sync aborted: %s", exc)
-            except Exception:
-                logger.exception("Unexpected error during Radarr watchlist sync")
         else:
-            logger.warning(
-                "Skipping Radarr sync: both RADARR_WATCHLIST_PROFILE and RADARR_REMOVED_PROFILE must be set"
+            logger.info(
+                "Skipping Radarr sync: missing RADARR_URL, RADARR_API_KEY, or LETTERBOXD_USERNAME"
             )
-    else:
-        logger.info(
-            "Skipping Radarr sync: missing RADARR_URL, RADARR_API_KEY, or LETTERBOXD_USERNAME"
-        )
 
-    logger.info("Completed letterboxd-sync run")
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        summary_text = ", ".join(summary_parts) if summary_parts else "no sync tasks executed"
+
+        if errors:
+            fail_summary = f"{summary_text} | {len(errors)} error(s): {errors[0]}"
+            logger.error("Completed letterboxd-sync run with errors in %d ms: %s", elapsed_ms, fail_summary)
+            kuma.fail(fail_summary, ping_ms=elapsed_ms)
+        else:
+            ok_summary = f"{summary_text} ({elapsed_ms} ms)"
+            logger.info("Completed letterboxd-sync run successfully: %s", ok_summary)
+            kuma.ok(ok_summary, ping_ms=elapsed_ms)
+
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        logger.exception("Fatal error in letterboxd-sync run")
+        kuma.fail(f"fatal: {exc}", ping_ms=elapsed_ms)
+        raise
 
 
 if __name__ == "__main__":
