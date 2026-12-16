@@ -15,6 +15,7 @@ services:
       - PLEX_TOKEN=<your Plex token>
       - PLEX_HOST=http://<your Plex host>:32400
       - BASE_URL=http://letterboxd-list:5000 # screeny05/letterboxd-list-radarr instance endpoint
+      - COLLECTIONS=["<username>/list/<list-slug>"]
       - CRON_SCHEDULE=30 * * * * # Sets schedule for running the sync
       - RADARR_URL=http://<your Radarr host>:7878
       - RADARR_API_KEY=<your Radarr API key>
