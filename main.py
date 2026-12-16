@@ -29,7 +29,6 @@ def setup_logging():
     root_logger.setLevel(level)
     root_logger.addHandler(handler)
 
-    # Quiet noisy third-party loggers unless running in DEBUG mode
     third_party_level = logging.DEBUG if level == logging.DEBUG else logging.WARNING
     logging.getLogger("urllib3").setLevel(third_party_level)
     logging.getLogger("requests").setLevel(third_party_level)
@@ -61,14 +60,12 @@ def scrape_letterboxd(listUrl):
         raise RuntimeError(f"Failed to fetch or parse Letterboxd endpoint '{listUrl}': {exc}") from exc
 
 
-def get_playlist_name(path_string):
+def get_collection_name(path_string):
     path_string = path_string.rstrip("/")
     parts = path_string.split("/")
-
-    username = parts[0]
-    list_name = parts[-1]
-    name = f"{list_name} by {username}"
-    logger.debug("Derived playlist name '%s' from path '%s'", name, path_string)
+    list_slug = parts[-1]
+    name = list_slug.replace("-", " ").title()
+    logger.debug("Derived collection name '%s' from path '%s'", name, path_string)
     return name
 
 
@@ -98,7 +95,6 @@ def has_reached_desired_quality(movie):
     if not movie_file:
         logger.debug("Movie '%s' (id=%s) hasFile=True but missing movieFile details", title, movie_id)
         return False
-    # Radarr sets qualityCutoffNotMet=False once the file meets or exceeds the profile's cutoff
     cutoff_not_met = movie_file.get("qualityCutoffNotMet")
     reached = cutoff_not_met is False
     logger.debug(
@@ -516,16 +512,17 @@ def plex_watchlist_sync(base_url, plex_host, plex_token, letterboxd_username):
     )
 
 
-def plex_list_sync(plex_host, plex_token, playlists):
-    logger.info("Starting Plex playlist sync for %d configured list URL(s)", len(playlists))
+def plex_collection_sync(plex_host, plex_token, collections):
+    logger.info("Starting Plex collection sync for %d configured list URL(s)", len(collections))
     server = PlexServer(plex_host, plex_token)
+    movies_section = server.library.section("Movies")
 
-    for listUrl in playlists:
-        logger.info("Syncing playlist from URL: %s", listUrl)
+    for listUrl in collections:
+        logger.info("Syncing collection from URL: %s", listUrl)
         try:
             letterboxdList = scrape_letterboxd(listUrl)
         except RuntimeError as exc:
-            logger.warning("Skipping playlist '%s' due to fetch error: %s", listUrl, exc)
+            logger.warning("Skipping collection '%s' due to fetch error: %s", listUrl, exc)
             continue
 
         plexFilms = []
@@ -538,37 +535,47 @@ def plex_list_sync(plex_host, plex_token, playlists):
                 continue
 
             try:
-                plex_film = server.library.section("Movies").getGuid(f"imdb://{imdb_id}")
+                plex_film = movies_section.getGuid(f"imdb://{imdb_id}")
                 plexFilms.append(plex_film)
-                logger.debug("Matched '%s' (imdb=%s) for playlist", title, imdb_id)
+                logger.debug("Matched '%s' (imdb=%s) for collection", title, imdb_id)
             except Exception:
                 missing_count += 1
                 logger.debug("'%s' (imdb=%s) not found in Plex Movies library", title, imdb_id)
                 continue
 
-        if not plexFilms:
-            logger.warning(
-                "Skipping playlist '%s': 0 matching movies found in Plex library (%d missing)",
-                listUrl,
+        collection_title = get_collection_name(listUrl)
+        try:
+            plexCollection = movies_section.collection(collection_title)
+            existing_items = plexCollection.items()
+            existing_by_key = {item.ratingKey: item for item in existing_items}
+            target_by_key = {item.ratingKey: item for item in plexFilms}
+
+            to_add = [item for key, item in target_by_key.items() if key not in existing_by_key]
+            to_remove = [item for key, item in existing_by_key.items() if key not in target_by_key]
+
+            if to_add:
+                plexCollection.addItems(to_add)
+                logger.info("Added %d item(s) to Plex collection '%s'", len(to_add), collection_title)
+            if to_remove:
+                plexCollection.removeItems(to_remove)
+                logger.info("Removed %d item(s) from Plex collection '%s'", len(to_remove), collection_title)
+            if not to_add and not to_remove:
+                logger.info("Plex collection '%s' is already up to date (%d items)", collection_title, len(plexFilms))
+        except NotFound:
+            if not plexFilms:
+                logger.warning(
+                    "Skipping creation of collection '%s': 0 matching movies found in Plex library (%d missing)",
+                    collection_title,
+                    missing_count,
+                )
+                continue
+            movies_section.createCollection(title=collection_title, items=plexFilms)
+            logger.info(
+                "Created Plex collection '%s' with %d movie(s) (%d list item(s) not in library)",
+                collection_title,
+                len(plexFilms),
                 missing_count,
             )
-            continue
-
-        playlist_title = get_playlist_name(listUrl)
-        try:
-            plexPlaylist = server.playlist(playlist_title)
-            plexPlaylist.delete()
-            logger.info("Deleted existing Plex playlist '%s' prior to recreation", playlist_title)
-        except NotFound:
-            logger.info("No existing Plex playlist named '%s'; creating new playlist", playlist_title)
-
-        server.createPlaylist(title=playlist_title, items=plexFilms)
-        logger.info(
-            "Created Plex playlist '%s' with %d movie(s) (%d list item(s) not in library)",
-            playlist_title,
-            len(plexFilms),
-            missing_count,
-        )
 
 
 def main():
@@ -604,20 +611,20 @@ def main():
         else:
             logger.info("Skipping Plex watchlist sync: LETTERBOXD_USERNAME not set")
 
-        raw_playlists = os.getenv("PLAYLISTS")
-        if raw_playlists:
+        raw_collections = os.getenv("COLLECTIONS")
+        if raw_collections:
             try:
-                playlists = json.loads(raw_playlists)
-                if not isinstance(playlists, list):
-                    logger.warning("Skipping playlists: PLAYLISTS must be a JSON list")
+                collections = json.loads(raw_collections)
+                if not isinstance(collections, list):
+                    logger.warning("Skipping collections: COLLECTIONS must be a JSON list")
                 else:
-                    plex_list_sync(plex_host, plex_token, playlists)
+                    plex_collection_sync(plex_host, plex_token, collections)
             except json.JSONDecodeError as exc:
-                logger.error("Skipping playlists: invalid PLAYLISTS JSON (%s)", exc)
+                logger.error("Skipping collections: invalid COLLECTIONS JSON (%s)", exc)
             except Exception:
-                logger.exception("Unexpected error during Plex playlist sync")
+                logger.exception("Unexpected error during Plex collection sync")
         else:
-            logger.info("Skipping Plex playlist sync: PLAYLISTS not set")
+            logger.info("Skipping Plex collection sync: COLLECTIONS not set")
     else:
         logger.warning("Skipping Plex sync: PLEX_TOKEN and/or PLEX_HOST not configured")
 
