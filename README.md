@@ -8,14 +8,19 @@ https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-ple
 ## Run with docker-compose
 ```
 services:
-    letterboxd-sync:
-        image: ghcr.io/choff3/letterboxd-sync:latest
-        environment:
-            - LETTERBOXD_USERNAME=<your Letterboxd username>
-            - PLEX_TOKEN=<your Plex token>
-            - PLEX_HOST='http://<your Plex host>:32400'
-            - BASE_URL='http://letterboxd-list:5000' # screeny05/letterboxd-list-radarr instance endpoint
-            - CRON_SCHEDULE='30 * * * *' # Sets schedule for running the sync
+  letterboxd-sync:
+    image: ghcr.io/choff3/letterboxd-sync:latest
+    environment:
+      - LETTERBOXD_USERNAME=<your Letterboxd username>
+      - PLEX_TOKEN=<your Plex token>
+      - PLEX_HOST=http://<your Plex host>:32400
+      - BASE_URL=http://letterboxd-list:5000 # screeny05/letterboxd-list-radarr instance endpoint
+      - CRON_SCHEDULE=30 * * * * # Sets schedule for running the sync
+      - RADARR_URL=http://<your Radarr host>:7878
+      - RADARR_API_KEY=<your Radarr API key>
+      - RADARR_WATCHLIST_PROFILE=<profile name for watchlist movies> # e.g. 4KRemux
+      - RADARR_REMOVED_PROFILE=<profile name when removed from watchlist> # e.g. HD
+      - RADARR_TAG_NAME=letterboxd # Optional, defaults to "letterboxd"
         depends_on:
             - redis
             - letterboxd-list
