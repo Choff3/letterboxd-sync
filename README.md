@@ -19,11 +19,12 @@ services:
       - RADARR_URL=http://<your Radarr host>:7878
       - RADARR_API_KEY=<your Radarr API key>
       - RADARR_WATCHLIST_PROFILE=<profile name for watchlist movies> # e.g. 4KRemux
-      - RADARR_REMOVED_PROFILE=<profile name when removed from watchlist> # e.g. HD
+      - RADARR_REMOVED_PROFILE=<profile name when removed from watchlist> # e.g. Downgrade
+      - RADARR_COMPLETED_PROFILE=<profile name once quality cutoff is met> # e.g. HD
       - RADARR_TAG_NAME=letterboxd # Optional, defaults to "letterboxd"
-        depends_on:
-            - redis
-            - letterboxd-list
+    depends_on:
+      - redis
+      - letterboxd-list
     letterboxd-list:
         image: screeny05/letterboxd-list-radarr:latest
         environment:
