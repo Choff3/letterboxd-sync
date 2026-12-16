@@ -23,6 +23,7 @@ services:
       - RADARR_REMOVED_PROFILE=<profile name when removed from watchlist> # e.g. Downgrade
       - RADARR_COMPLETED_PROFILE=<profile name once quality cutoff is met> # e.g. HD
       - RADARR_TAG_NAME=letterboxd # Optional, defaults to "letterboxd"
+      - UPTIME_KUMA_PUSH_URL=http://<your-uptime-kuma-host>:3001/api/push/<your-push-token>
     depends_on:
       - redis
       - letterboxd-list
