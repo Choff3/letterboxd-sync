@@ -6,6 +6,12 @@ services:
             - LETTERBOXD_USERNAME=${LETTERBOXD_USERNAME}
             - PLEX_TOKEN=${PLEX_TOKEN}
             - PLEX_HOST=${PLEX_HOST}
+            - RADARR_URL=${RADARR_URL}
+            - RADARR_API_KEY=${RADARR_API_KEY}
+            - RADARR_WATCHLIST_PROFILE=4KRemux
+            - RADARR_REMOVED_PROFILE=Downgrade
+            - RADARR_COMPLETED_PROFILE=HD
+            - RADARR_TAG_NAME=letterboxd
         depends_on:
             - redis
             - letterboxd-list
